@@ -12,7 +12,7 @@ from fastapi.responses import HTMLResponse
 load_dotenv()
 
 STATE_FILE = os.getenv("STATE_FILE", "../Polytest/state.json")
-DB_FILE = "trades.db"
+DB_FILE = os.getenv("DB_FILE", "trades.db")
 _ws_clients: list[WebSocket] = []
 
 
