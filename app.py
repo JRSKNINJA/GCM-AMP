@@ -4,7 +4,6 @@ import os
 import sqlite3
 from contextlib import asynccontextmanager
 from datetime import datetime
-from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -33,6 +32,12 @@ def init_db():
             fear_greed INTEGER
         )
     """)
+    try:
+        # Dedupe guard: without this, INSERT OR IGNORE never ignores and every
+        # dashboard restart re-inserts the current cycle as a duplicate row.
+        con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_cycle ON trades(cycle)")
+    except sqlite3.IntegrityError:
+        pass  # pre-existing duplicates from before the index — keep serving
     con.commit()
     con.close()
 
@@ -52,7 +57,7 @@ def record_trade(state: dict):
                 execution.get("amount_usdc", 0),
                 execution.get("market", "")[:200] if execution.get("market") else "",
                 state.get("risk_score", 0),
-                state.get("fear_greed_value", 0),
+                state.get("fear_greed_value", 50),
             ),
         )
         con.commit()
@@ -104,14 +109,14 @@ async def state_watcher():
                 last_cycle = cycle
                 record_trade(state)
                 msg = json.dumps(state, default=str)
-                dead = []
-                for ws in _ws_clients:
+                # Iterate a snapshot: the endpoint coroutine mutates _ws_clients
+                # concurrently while send_text is suspended
+                for ws in list(_ws_clients):
                     try:
                         await ws.send_text(msg)
                     except Exception:
-                        dead.append(ws)
-                for ws in dead:
-                    _ws_clients.remove(ws)
+                        if ws in _ws_clients:
+                            _ws_clients.remove(ws)
         except Exception:
             pass
         await asyncio.sleep(15)
@@ -170,7 +175,10 @@ async def dashboard():
     exec_status = state.get("execution", {}).get("status", "unknown")
     trade_amount = state.get("execution", {}).get("amount_usdc", 0)
     market = state.get("execution", {}).get("market", "—")
-    fear_greed = state.get("fear_greed_value", 50)
+    try:
+        fear_greed = max(0, min(100, int(state.get("fear_greed_value", 50) or 50)))
+    except (TypeError, ValueError):
+        fear_greed = 50
 
     signal_label = {1: "BUY", -1: "SELL", 0: "FLAT"}.get(signal, "FLAT")
     signal_color = {1: "#00c853", -1: "#d50000", 0: "#9e9e9e"}.get(signal, "#9e9e9e")
@@ -181,7 +189,7 @@ async def dashboard():
 
     trade_rows = ""
     for t in trades_list:
-        s_emoji = {"paper_trade": "📄", "executed": "✅", "blocked": "🚫", "no_trade": "⏸"}.get(t["status"], "❓")
+        s_emoji = {"paper_trade": "📄", "executed": "✅", "blocked": "🚫", "no_trade": "⏸", "error": "❌"}.get(t["status"], "❓")
         sig_label = {1: "BUY", -1: "SELL", 0: "FLAT"}.get(t["signal"], "FLAT")
         trade_rows += f"""<tr>
           <td>#{t['cycle']}</td>
@@ -337,8 +345,9 @@ async def dashboard():
         document.getElementById('ts').textContent = (s.timestamp||'').slice(0,19).replace('T',' ');
         document.getElementById('market-box').textContent = s.execution?.market || '—';
         if(s.fear_greed_value != null) {{
-          document.getElementById('fg-val').textContent = s.fear_greed_value;
-          document.getElementById('fg-needle').style.left = s.fear_greed_value + '%';
+          const fg = Math.max(0, Math.min(100, Number(s.fear_greed_value) || 50));
+          document.getElementById('fg-val').textContent = fg;
+          document.getElementById('fg-needle').style.left = fg + '%';
         }}
       }};
       ws.onclose = () => setTimeout(connectWS, 3000);
